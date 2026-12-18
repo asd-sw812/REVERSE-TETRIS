@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>REVERSE TETRIS</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090c18;color:#eef1ff;font:15px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center;padding:18px}
+main{width:min(100%,720px)}header,footer{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}header{margin-bottom:13px}footer{margin-top:14px;color:#aab4d0;font-size:12px}h1,h2,p{margin:0}h1,h2,strong,.mono{font-family:monospace}h1{font-size:clamp(21px,5vw,34px);letter-spacing:-.07em}small{color:#aab4d0;letter-spacing:.13em;font-weight:700}button{cursor:pointer;background:#ffe477;color:#141421;border:0;border-radius:4px;font:bold 14px monospace;padding:11px 16px}button.secondary{background:#272c43;color:#f0f3ff}button:focus-visible{outline:2px solid white;outline-offset:3px}
+.layout{position:relative;display:grid;grid-template-columns:1fr auto 1fr;gap:14px;align-items:start}.stats{background:#141a2b;border:1px solid #2b3551;border-radius:6px;padding:14px;display:grid;gap:7px}.stats strong{font-size:clamp(15px,3vw,25px)}.stats .time{color:#ffe477}progress{width:100%;height:7px;accent-color:#ffe477}.stage{position:relative;border:1px solid #3b4566;box-shadow:0 10px 40px #0008;overflow:hidden}canvas{display:block;width:min(280px,calc((100dvh - 155px)/2),calc(100vw - 36px));height:auto;background:#101529}.overlay{position:absolute;inset:0;display:flex;justify-content:center;align-items:center;background:#080b16de;padding:14px;text-align:center}.overlay[hidden]{display:none}.overlay article{width:min(100%,310px);display:grid;gap:16px}.overlay h2{font-size:clamp(24px,5vw,39px);color:#ffe477;line-height:1}.overlay p{line-height:1.65;color:#d1d8ee}.actions{display:flex;justify-content:center;gap:8px}.danger{position:absolute;top:10px;inset-inline:0;text-align:center;color:#ff8290;font:bold 18px monospace;text-shadow:0 2px 5px #000;pointer-events:none}kbd{color:#ffe477;font:inherit} @media(max-width:540px){.layout{grid-template-columns:1fr 1fr;gap:8px}.stage{grid-column:1/-1;grid-row:2;justify-self:center}.stats{padding:7px 10px;display:flex;flex-wrap:wrap;align-items:center}.stats progress{display:none}canvas{width:min(280px,calc((100dvh - 200px)/2),calc(100vw - 36px))}}
+</style>
+</head>
+<body>
+<main>
+<header><div><small>SURVIVE THE CLEAR</small><h1>REVERSE TETRIS</h1></div><button id="sound" class="secondary" aria-pressed="true">소리 켜짐</button></header>
+<div class="layout">
+<section class="stats" aria-label="남은 시간"><small>TIME LEFT</small><strong class="time" id="time">30.0</strong><progress id="progress" max="30" value="30" aria-label="남은 시간"></progress><small id="phase">속도 1 / 3</small></section>
+<div class="stage"><canvas id="field" width="280" height="560" aria-label="10열 20행 게임 필드"></canvas><div class="danger" id="danger" hidden>DANGER!</div></div>
+<section class="stats" aria-label="점수와 삭제 줄"><small>SCORE</small><strong id="score">0</strong><small>LINES</small><strong id="lines">0</strong></section>
+<div class="overlay" id="overlay"><article><small id="eyebrow"></small><h2 id="heading"></h2><p id="message"></p><div class="actions"><button id="action"></button><button id="title" class="secondary">TITLE</button></div></article></div>
+</div>
+<footer><span><kbd>A D / ← →</kbd> 이동 · <kbd>W / ↑ / Space</kbd> 점프 · <kbd>S / ↓</kbd> 급강하</span><span><kbd>ESC</kbd> 일시정지 · <kbd>R</kbd> 재시작</span></footer>
+</main>
+<script>
+'use strict';
+const COLS = 10, ROWS = 20, CELL = 28, DURATION = 30;
+const AI_PACES = [
+  { fall: .20, move: .13, warning: .62 },
+  { fall: .145, move: .11, warning: .49 },
+  { fall: .10, move: .09, warning: .38 }
+];
+const SPAWN_DELAY = .14;
+const GRAVITY = 28, JUMP_SPEED = 12.7, PLAYER_SIZE = 1, STEP = 1 / 120;
+const SHAPES = [
+  ['#40dceb', [[0,0],[1,0],[2,0],[3,0]]],
+  ['#f6ae51', [[0,0],[1,0],[0,1],[1,1]]],
+  ['#b384ff', [[0,0],[1,0],[2,0],[1,1]]],
+  ['#ff845e', [[0,0],[0,1],[0,2],[1,2]]],
+  ['#648cff', [[1,0],[1,1],[0,2],[1,2]]],
+  ['#64ddb0', [[1,0],[2,0],[0,1],[1,1]]],
+  ['#ef75a8', [[0,0],[1,0],[1,1],[2,1]]]
+];
+const ui = Object.fromEntries(['field','time','progress','phase','score','lines','danger','overlay','eyebrow','heading','message','action','title','sound'].map(id => [id,document.getElementById(id)]));
+const ctx = ui.field.getContext('2d');
+const board = [], player = {x:4,y:19,vy:0,grounded:true};
+const keys = new Set();
+let activePiece, bag, particles, flashes, state, elapsed, clearedLines, spawnClock;
+let dangerRow, audio, soundOn = true, shake, endingClock, endReason, jumpQueued, lastFrame, accumulator=0;
+const emptyRow = () => Array(COLS).fill(null);
+const speedLevel = () => Math.min(AI_PACES.length - 1, Math.floor(elapsed / (DURATION / AI_PACES.length)));
+const score = () => Math.floor(elapsed * 100) + clearedLines * 200 + (state === 'won' ? 1000 : 0);
+const pieceCells = (piece, dy = 0) => piece.shape.map(([x,y]) => [piece.x+x,piece.y+y+dy]);
+const overlap = (ax,ay,bx,by) => ax < bx+1-1e-7 && ax+1 > bx+1e-7 && ay < by+1-1e-7 && ay+1 > by+1e-7;
+const touchesPlayer = (x,y) => overlap(player.x,player.y,x,y);
+
+function unlockAudio(){
+  const Audio = window.AudioContext || window.webkitAudioContext;
+  if (soundOn && Audio) {
+    audio ||= new Audio();
+    if (audio.state === 'suspended') audio.resume().catch(() => {});
+  }
+}
+const tones = {
+  land:[105], jump:[330,520], clear:[440,660,880], danger:[238,184],
+  fail:[220,146,84], win:[392,494,587,784]
+};
+function playSound(name){
+  if (!soundOn || !audio || audio.state !== 'running') return;
+  tones[name].forEach((note,i) => {
+    const oscillator = audio.createOscillator(), gain = audio.createGain();
+    const start = audio.currentTime + i * .075;
+    oscillator.type = name === 'land' ? 'triangle' : 'square';
+    oscillator.frequency.value = note;
+    gain.gain.setValueAtTime(.035,start);
+    gain.gain.exponentialRampToValueAtTime(.001,start+.09);
+    oscillator.connect(gain).connect(audio.destination);
+    oscillator.start(start);
+    oscillator.stop(start+.1);
+  });
+}
+function reset(next){
+  board.splice(0,board.length,...Array.from({length:ROWS},emptyRow));
+  // Uneven starter terrain gives the first few drops shelves and gaps.
+  for (const [y,pattern] of [[17,'.......AA.'],[18,'..BB..AA..'],[19,'CCBB.CCD.D']]) {
+    [...pattern].forEach((c,x) => {
+      if (c !== '.') board[y][x] = ['#648cff','#b384ff','#40dceb','#64ddb0'][c.charCodeAt(0)-65];
+    });
+  }
+  Object.assign(player,{x:4,y:19,vy:0,grounded:true});
+  activePiece = null;
+  bag=[];particles=[];flashes=[];keys.clear();
+  elapsed=0;clearedLines=0;spawnClock=0;shake=0;endingClock=0;dangerRow=-1;
+  jumpQueued=false;endReason='';accumulator=0;
+  state=next;
+  if (next==='playing') spawnPiece();
+  showScreen();
+}
+function showScreen(){
+  ui.overlay.hidden = state==='playing' || state==='ending';
+  if (ui.overlay.hidden) return;
+  const screens = {
+    title:[DURATION+'초 생존 아케이드','REVERSE TETRIS','노란 블록을 움직여 '+DURATION+'초 동안 살아남으세요. 붉게 깜빡이는 하드드롭 경로를 피하고, 완성되기 직전의 줄에서 탈출하세요.','START'],
+    paused:['PAUSED','일시정지','ESC를 누르면 이어서 플레이합니다.','RESUME'],
+    lost:['GAME OVER','ERASED',endReason,'RETRY'],
+    won:['CLEAR','SURVIVED',DURATION+'초 생존 성공 · 클리어 보너스 +1,000','RETRY']
+  };
+  const [label,heading,message,action] = screens[state];
+  ui.eyebrow.textContent=label;ui.heading.textContent=heading;ui.message.textContent=message;
+  if (state==='lost' || state==='won') ui.message.textContent += ' · '+elapsed.toFixed(1)+'초 · '+score().toLocaleString('ko-KR')+'점 · '+clearedLines+'줄 삭제';
+  ui.action.textContent=action;ui.title.hidden=state==='title';
+}
+function spawnPiece(){
+  if (!bag.length) {
+    bag=SHAPES.slice();
+    for(let i=bag.length-1;i>0;i--){
+      const j=Math.floor(Math.random()*(i+1));
+      [bag[i],bag[j]]=[bag[j],bag[i]];
+    }
+  }
+  const [color,shape]=bag.pop();
+  const width=Math.max(...shape.map(([x])=>x))+1;
+  activePiece={shape,color,x:Math.floor((COLS-width)/2),y:0,moveClock:0,route:[],spin:false};
+  if (!canFallTo(activePiece,0)) {
+    fail('상단에 새 블록이 들어올 공간이 없습니다.');
+    return;
+  }
+  if (pieceCells(activePiece).some(([x,y])=>touchesPlayer(x,y))) {
+    fail('낙하 블록에 깔렸습니다.');
+    return;
+  }
+  activePiece.route=choosePlacement(activePiece);
+}
+function canFallTo(piece,dy){
+  return pieceCells(piece,dy).every(([x,y])=>x>=0&&x<COLS&&y>=0&&y<ROWS&&!board[y][x]);
+}
+function nextPose(piece,move){
+  if(move==='down'||typeof move==='number'){
+    const next={...piece,x:piece.x+(move==='down'?0:move),y:piece.y+(move==='down'?1:0)};
+    return canFallTo(next,0)?next:null;
+  }
+  const size=Math.max(...piece.shape.flat())+1;
+  if(size===2) return null;
+  const shape=piece.shape.map(([x,y])=>move==='cw'?[size-1-y,x]:[y,size-1-x]);
+  // Try the rotation in place first, then small wall and floor kicks.
+  for(const [dx,dy] of [[0,0],[-1,0],[1,0],[0,-1],[-1,-1],[1,-1],[-2,0],[2,0],[0,-2]]){
+    const next={...piece,shape,x:piece.x+dx,y:piece.y+dy};
+    if(canFallTo(next,0)) return next;
+  }
+  return null;
+}
+function dropDistance(piece){
+  let drop=0;
+  while(canFallTo(piece,drop+1)) drop++;
+  return drop;
+}
+function placementValue(piece){
+  const drop=dropDistance(piece);
+  const trial=board.map(line=>line.slice());
+  for(const [x,y] of pieceCells(piece,drop)) trial[y][x]=piece.color;
+  const remaining=trial.filter(line=>line.some(cell=>!cell));
+  const lines=ROWS-remaining.length;
+  const heights=[];
+  let holes=0;
+  for(let x=0;x<COLS;x++){
+    const top=remaining.findIndex(line=>line[x]);
+    heights.push(top<0?0:remaining.length-top);
+    if(top>=0) for(let y=top+1;y<remaining.length;y++) if(!remaining[y][x]) holes++;
+  }
+  const roughness=heights.slice(1).reduce((sum,height,x)=>sum+Math.abs(height-heights[x]),0);
+  return lines*13-holes*5-Math.max(...heights)*1.6-heights.reduce((a,b)=>a+b,0)*.42-roughness*.75;
+}
+function choosePlacement(piece){
+  const queue=[{pose:piece,route:[],spin:false}], seen=new Set(), values=new Map();
+  let bestRoute=[],bestValue=-Infinity;
+  const spinBonus=Math.random()<.55?5.6:0;
+  const shapeKey=pose=>pose.shape.map(cell=>cell.join(',')).sort().join('/');
+  for(let i=0;i<queue.length;i++){
+    const {pose,route,spin}=queue[i];
+    const orientation=shapeKey(pose);
+    const key=pose.x+':'+pose.y+':'+orientation+':'+spin;
+    if(seen.has(key))continue;
+    seen.add(key);
+    const drop=dropDistance(pose);
+    const landing=pose.x+':'+(pose.y+drop)+':'+orientation;
+    if(!values.has(landing))values.set(landing,placementValue(pose)+Math.random()*1.2);
+    const value=values.get(landing)-route.length*.22+(spin&&drop===0?spinBonus:0);
+    if(value>bestValue){bestValue=value;bestRoute=route;}
+    for(const move of [-1,1,'down','cw','ccw']){
+      const next=nextPose(pose,move);
+      if(!next)continue;
+      const spins=(move==='cw'||move==='ccw')&&drop<=2&&!canFallTo(next,1);
+      queue.push({pose:next,route:[...route,move],spin:spins});
+    }
+  }
+  return bestRoute;
+}
+function advanceAI(dt){
+  const piece=activePiece;
+  const pace=AI_PACES[speedLevel()];
+  piece.moveClock+=dt;
+  if(piece.route.length){
+    const move=piece.route[0];
+    const interval=move==='down'?pace.fall:pace.move;
+    if(piece.moveClock<interval)return;
+    piece.moveClock=0;
+    piece.route.shift();
+    const next=nextPose(piece,move);
+    if(!next){piece.route=[];return;}
+    if(pieceCells(next).some(([x,y])=>touchesPlayer(x,y))){
+      if(move==='down')fail('낙하 블록에 깔렸습니다.');
+      else piece.route=[];
+      return;
+    }
+    piece.spin=(move==='cw'||move==='ccw')&&dropDistance(piece)<=2&&!canFallTo(next,1);
+    piece.x=next.x;piece.y=next.y;piece.shape=next.shape;
+    return;
+  }
+  // Blink the landing guide before committing to the hard drop.
+  if(piece.moveClock<pace.warning)return;
+  const distance=dropDistance(piece);
+  for(let step=1;step<=distance;step++){
+    if(pieceCells(piece,step).some(([x,y])=>touchesPlayer(x,y))){
+      piece.y+=step-1;
+      fail('하드드롭 경로에 깔렸습니다.');
+      return;
+    }
+  }
+  piece.y+=distance;
+  if(distance>0){
+    shake=.16;
+    for(const [x,y] of pieceCells(piece))burst(x+.5,y+.5,piece.color,3);
+  }else if(piece.spin){
+    for(const [x,y] of pieceCells(piece))burst(x+.5,y+.5,piece.color,5);
+  }
+  lockPiece();
+}
+function solids(){
+  const blocks = activePiece ? pieceCells(activePiece) : [];
+  for(let y=Math.max(0,Math.floor(player.y)-1);y<=Math.min(ROWS-1,Math.floor(player.y)+2);y++){
+    for(let x=0;x<COLS;x++) if(board[y][x]) blocks.push([x,y]);
+  }
+  return blocks;
+}
+function moveAxis(axis,delta,blocks){
+  const limit=axis==='x'?COLS:ROWS;
+  const otherAxis=axis==='x'?'y':'x';
+  const current=player[axis], other=player[otherAxis];
+  let next=Math.max(0,Math.min(limit-PLAYER_SIZE,current+delta));
+  for(const [bx,by] of blocks){
+    const [along,cross]=axis==='x'?[bx,by]:[by,bx];
+    if(other+1<=cross+1e-7 || other>=cross+1-1e-7) continue;
+    if(delta>0 && current+1<=along+1e-7) next=Math.min(next,along-1);
+    if(delta<0 && current>=along+1-1e-7) next=Math.max(next,along+1);
+  }
+  player[axis]=next;
+  return Math.abs(next-current-delta)>1e-7;
+}
+function updatePlayer(dt){
+  const blocks=solids();
+  const right=keys.has('ArrowRight')||keys.has('KeyD');
+  const left=keys.has('ArrowLeft')||keys.has('KeyA');
+  moveAxis('x',(Number(right)-Number(left))*7.8*dt,blocks);
+  if (jumpQueued && player.grounded) {
+    player.vy=-JUMP_SPEED;
+    playSound('jump');
+  }
+  jumpQueued=false;
+  if (keys.has('KeyS')||keys.has('ArrowDown')) player.vy=Math.max(player.vy,14);
+  player.vy=Math.min(19,player.vy+GRAVITY*dt);
+  const dropping=player.vy>0;
+  const hit=moveAxis('y',player.vy*dt,blocks);
+  player.grounded=hit&&dropping;
+  if(hit) player.vy=0;
+}
+function updatePiece(dt){
+  if(!activePiece){
+    spawnClock+=dt;
+    if(spawnClock>=SPAWN_DELAY){spawnClock=0;spawnPiece();}
+    return;
+  }
+  advanceAI(dt);
+}
+function lockPiece(){
+  const cells=pieceCells(activePiece);
+  if(cells.some(([x,y])=>touchesPlayer(x,y))){
+    fail('낙하 블록에 깔렸습니다.');
+    return;
+  }
+  for(const [x,y] of cells) board[y][x]=activePiece.color;
+  activePiece=null;
+  playSound('land');
+  if(board[0].some(Boolean)) fail('블록이 필드 최상단까지 쌓였습니다.');
+}
+function burst(x,y,color,count){
+  for(let i=0;i<count;i++){
+    particles.push({x,y,vx:(Math.random()-.5)*13,vy:-Math.random()*7,life:.35+Math.random()*.5,color});
+  }
+}
+function fail(reason,row=-1){
+  state='ending';endReason=reason;endingClock=.78;shake=.33;
+  if(row>=0) flashes.push({row,life:.48});
+  burst(player.x+.5,player.y+.5,'#ffe477',27);
+  playSound('fail');dangerRow=-1;
+}
+function checkLines(){
+  // Continuous movement uses the grid cell containing the player's center.
+  const row=Math.floor(player.y+.5), col=Math.floor(player.x+.5);
+  const filled=board[row].filter(Boolean).length;
+  const occupied=board[row][col]?0:1;
+  const gaps=COLS-filled-occupied;
+  if(gaps===0){
+    fail('YOU HAVE BEEN ERASED · 노란 블록이 포함된 줄이 완성됐습니다.',row);
+    return;
+  }
+  const full=[];
+  for(let y=0;y<ROWS;y++) if(board[y].every(Boolean)) full.push(y);
+  if(full.length){
+    for(const y of full){
+      flashes.push({row:y,life:.28});
+      board[y].forEach((color,x)=>burst(x+.5,y+.5,color,3));
+    }
+    // The player stays in world space when support disappears. If a row
+    // shifts into the player, resolve upward until the geometry is clear.
+    for(const y of full.slice().reverse()) board.splice(y,1);
+    board.unshift(...full.map(emptyRow));
+    const blocks=solids();
+    // Use the whole settled board: clearing several rows can move the player
+    // beyond the small neighborhood normally queried by platform physics.
+    const falling=activePiece?pieceCells(activePiece):[];
+    function intersectsAt(y){
+      return falling.some(([x,by])=>overlap(player.x,y,x,by)) ||
+        board.some((line,by)=>line.some((color,x)=>color&&overlap(player.x,y,x,by)));
+    }
+    if(blocks.some(([x,y])=>touchesPlayer(x,y))){
+      let y=Math.floor(player.y);
+      while(y>=0 && intersectsAt(y)) y--;
+      if(y<0){ fail('줄 삭제로 이동한 블록 사이에 끼였습니다.');return; }
+      player.y=y;player.vy=0;
+    }
+    player.grounded=false;
+    clearedLines+=full.length;
+    playSound('clear');
+  }
+  const nextDanger=!full.length&&gaps<=2?row:-1;
+  if(nextDanger>=0&&dangerRow!==nextDanger) playSound('danger');
+  dangerRow=nextDanger;
+}
+function tick(dt){
+  if(state==='paused'||state==='title') return;
+  for(const p of particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=17*dt;p.life-=dt;}
+  particles=particles.filter(p=>p.life>0);
+  for(const f of flashes) f.life-=dt;
+  flashes=flashes.filter(f=>f.life>0);
+  shake=Math.max(0,shake-dt);
+  if(state==='ending'){
+    endingClock-=dt;
+    if(endingClock<=0){state='lost';showScreen();}
+    return;
+  }
+  if(state!=='playing') return;
+  elapsed=Math.min(DURATION,elapsed+dt);
+  updatePlayer(dt);
+  checkLines();
+  if(state!=='playing') return;
+  updatePiece(dt);
+  if(state!=='playing') return;
+  checkLines();
+  if(state==='playing'&&elapsed>=DURATION-1e-8){
+    elapsed=DURATION;state='won';dangerRow=-1;playSound('win');showScreen();
+  }
+}
+function block(x,y,color,hero=false){
+  const px=x*CELL,py=y*CELL;
+  ctx.fillStyle=color;ctx.fillRect(px+1,py+1,CELL-2,CELL-2);
+  ctx.fillStyle='#ffffff44';ctx.fillRect(px+2,py+2,CELL-4,3);
+  ctx.fillStyle='#00000042';ctx.fillRect(px+2,py+CELL-5,CELL-4,3);
+  if(hero){
+    ctx.fillStyle='#211b24';ctx.fillRect(px+7,py+10,4,7);ctx.fillRect(px+17,py+10,4,7);
+  }
+}
+function paint(now){
+  ctx.fillStyle='#101529';ctx.fillRect(0,0,280,560);
+  ctx.save();
+  if(shake) ctx.translate(Math.sin(now*.08)*shake*15,Math.cos(now*.1)*shake*9);
+  ctx.strokeStyle='#242d46';ctx.lineWidth=1;ctx.beginPath();
+  for(let x=0;x<COLS;x++){ctx.moveTo(x*CELL+.5,0);ctx.lineTo(x*CELL+.5,560);}
+  for(let y=0;y<ROWS;y++){ctx.moveTo(0,y*CELL+.5);ctx.lineTo(280,y*CELL+.5);}
+  ctx.stroke();
+  board.forEach((line,y)=>line.forEach((color,x)=>{if(color)block(x,y,color);}));
+  if(activePiece){
+    const drop=dropDistance(activePiece);
+    const warning=!activePiece.route.length&&state==='playing'&&drop>0;
+    if(warning){
+      ctx.fillStyle='#ff526223';
+      for(let step=1;step<=drop;step++){
+        for(const [x,y] of pieceCells(activePiece,step))ctx.fillRect(x*CELL+1,y*CELL+1,26,26);
+      }
+    }
+    ctx.strokeStyle=warning?(Math.sin(elapsed*28)>0?'#ff657a':'#ff657a70'):activePiece.color+'78';
+    ctx.setLineDash([3,3]);
+    if(drop>0) for(const [x,y] of pieceCells(activePiece,drop)) ctx.strokeRect(x*CELL+3,y*CELL+3,22,22);
+    ctx.setLineDash([]);
+    for(const [x,y] of pieceCells(activePiece))block(x,y,activePiece.color);
+  }
+  if(dangerRow>=0){
+    ctx.fillStyle=Math.sin(elapsed*21)>0?'#ff39535e':'#ff395327';
+    ctx.fillRect(0,dangerRow*CELL,280,CELL);
+  }
+  if(state!=='ending'&&state!=='lost') block(player.x,player.y,'#ffe477',true);
+  for(const f of flashes){
+    ctx.globalAlpha=Math.min(1,f.life*2.8);ctx.fillStyle='#fff';ctx.fillRect(0,f.row*CELL,280,CELL);
+  }
+  for(const p of particles){
+    ctx.globalAlpha=Math.min(1,p.life*3);ctx.fillStyle=p.color;ctx.fillRect(p.x*CELL,p.y*CELL,4,4);
+  }
+  ctx.restore();
+  ui.time.textContent=(DURATION-elapsed).toFixed(1);
+  ui.progress.value=DURATION-elapsed;
+  ui.score.textContent=score().toLocaleString('ko-KR');
+  ui.lines.textContent=clearedLines;
+  ui.phase.textContent='속도 '+(speedLevel()+1)+' / 3';
+  ui.danger.hidden=dangerRow<0&&state!=='ending';
+  ui.danger.textContent=state==='ending'?(endReason.startsWith('YOU')?'YOU HAVE BEEN ERASED':'ERASED'):'DANGER!';
+}
+function frame(now){
+  if(lastFrame!==undefined) accumulator+=Math.min(.1,(now-lastFrame)/1000);
+  lastFrame=now;
+  while(accumulator>=STEP){tick(STEP);accumulator-=STEP;}
+  paint(now);
+  requestAnimationFrame(frame);
+}
+function togglePause(){
+  if(state==='playing'){state='paused';keys.clear();jumpQueued=false;}
+  else if(state==='paused')state='playing';
+  showScreen();
+}
+const jumpKeys=['KeyW','ArrowUp','Space'];
+const controlKeys=[...jumpKeys,'KeyA','KeyD','KeyS','ArrowLeft','ArrowRight','ArrowDown','Escape','KeyR'];
+window.addEventListener('keydown',event=>{
+  const code=event.code;
+  if(!controlKeys.includes(code))return;
+  if(code==='Space'&&state!=='playing'&&event.target instanceof HTMLButtonElement)return;
+  event.preventDefault();
+  if(code==='Escape'&&!event.repeat){togglePause();return;}
+  if(code==='KeyR'&&!event.repeat){unlockAudio();reset('playing');return;}
+  if(state!=='playing')return;
+  keys.add(code);
+  if(jumpKeys.includes(code)&&!event.repeat)jumpQueued=true;
+});
+window.addEventListener('keyup',event=>keys.delete(event.code));
+window.addEventListener('blur',()=>{if(state==='playing')togglePause();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&state==='playing')togglePause();});
+ui.action.onclick=()=>{
+  unlockAudio();ui.action.blur();
+  if(state==='paused')togglePause();
+  else reset('playing');
+};
+ui.title.onclick=()=>reset('title');
+ui.sound.onclick=()=>{
+  soundOn=!soundOn;
+  ui.sound.textContent=soundOn?'소리 켜짐':'소리 꺼짐';
+  ui.sound.setAttribute('aria-pressed',String(soundOn));
+  unlockAudio();
+};
+reset('title');
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
